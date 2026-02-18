@@ -66,6 +66,7 @@ class ModelArguments:
     mm_patch_merge_type: Optional[str] = field(default='flat')
     mm_vision_select_feature: Optional[str] = field(default="patch")
     mm_vision_downsample_factor: Optional[float] = field(default=1.0)
+    # TODO: add a nested Argument class for token merging in vision tower
 
 
 @dataclass

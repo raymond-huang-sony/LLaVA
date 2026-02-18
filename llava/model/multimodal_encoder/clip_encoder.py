@@ -3,6 +3,8 @@ import torch.nn as nn
 
 from transformers import CLIPVisionModel, CLIPImageProcessor, CLIPVisionConfig
 
+from llava.model.token_reduction import tome
+
 
 def pixel_shuffle(vision_features: torch.Tensor, scale_factor: float = 0.5):
     """Perform pixel shuffle downsampling on vision features.
@@ -60,7 +62,7 @@ class CLIPVisionTower(nn.Module):
         self.vision_tower_name = vision_tower
         self.select_layer = args.mm_vision_select_layer
         self.select_feature = getattr(args, 'mm_vision_select_feature', 'patch')
-        self.downsample_factor = getattr(args, 'mm_vision_downsample_factor', 0.5)
+        self.downsample_factor = getattr(args, 'mm_vision_downsample_factor', 1.)
 
         if not delay_load:
             self.load_model()
@@ -172,12 +174,29 @@ class CLIPVisionTowerS2(CLIPVisionTower):
 
         self.image_processor = CLIPImageProcessor.from_pretrained(self.vision_tower_name)
         self.vision_tower = CLIPVisionModel.from_pretrained(self.vision_tower_name, device_map=device_map)
+        # Load self.downsample_factor from config if available, otherwise use args
+        if hasattr(self.vision_tower.config, 'downsample_factor'):
+            self.downsample_factor = self.vision_tower.config.downsample_factor
+        # Save downsample_factor to config for checkpoint persistence
+        self.vision_tower.config.downsample_factor = self.downsample_factor
+
         self.vision_tower.requires_grad_(False)
 
         self.image_processor.size['shortest_edge'] = self.s2_image_size
         self.image_processor.crop_size['height'] = self.image_processor.crop_size['width'] = self.s2_image_size
 
         self.is_loaded = True
+
+        # apply token merging
+        tome_args = {
+            'trace_source': False,
+            'prop_attn': True,
+            'pixel_shuffle': self.downsample_factor,
+        }
+        self.vision_tower = tome.patch.hf_clip(self.vision_tower, **tome_args)
+        self.vision_tower.r = 16
+
+
 
     @torch.no_grad()
     def forward_feature(self, images):

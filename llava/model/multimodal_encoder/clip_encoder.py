@@ -60,7 +60,7 @@ class CLIPVisionTower(nn.Module):
         self.vision_tower_name = vision_tower
         self.select_layer = args.mm_vision_select_layer
         self.select_feature = getattr(args, 'mm_vision_select_feature', 'patch')
-        self.downsample_factor = getattr(args, 'mm_vision_downsample_factor', 1)
+        self.downsample_factor = getattr(args, 'mm_vision_downsample_factor', 0.5)
 
         if not delay_load:
             self.load_model()

@@ -108,12 +108,12 @@ class ToMeCLIPAttention(CLIPAttention):
 
         # get query proj
         query_states = self.q_proj(hidden_states) * self.scale
-        key_states = self._shape(self.k_proj(hidden_states), -1, bsz)
+        key_states = self._shape(self.k_proj(hidden_states), -1, bsz) # bsz, nheads, seq_len, head_dim
         value_states = self._shape(self.v_proj(hidden_states), -1, bsz)
 
         proj_shape = (bsz * self.num_heads, -1, self.head_dim)
         query_states = self._shape(query_states, tgt_len, bsz).view(*proj_shape)
-        key_states = key_states.view(*proj_shape)
+        key_states = key_states.view(*proj_shape) # bsz * nheads, seq_len, head_dim
         value_states = value_states.view(*proj_shape)
 
         src_len = key_states.size(1)
@@ -178,7 +178,8 @@ class ToMeCLIPAttention(CLIPAttention):
         attn_output = self.out_proj(attn_output)
 
         # Return k as well here
-        key_states = self._shape(key_states, -1, bsz)
+        # bsz * nheads, seq_len, head_dim -> bsz, nheads, seq_len, head_dim
+        key_states = key_states.view(bsz, self.num_heads, -1, self.head_dim)
         return attn_output, attn_weights_reshaped, key_states.mean(1)
 
 

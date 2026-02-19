@@ -1,5 +1,7 @@
 #!/bin/bash
 
+set -ex
+
 MODEL=${MODEL:-"liuhaotian/llava-v1.5-7b"}
 MODEL_NAME=$(basename ${MODEL})
 
@@ -11,6 +13,18 @@ CHUNKS=${#GPULIST[@]}
 CKPT=$MODEL_NAME
 SPLIT="llava_gqa_testdev_balanced"
 GQADIR="./playground/data/eval/gqa/data"
+
+# clear previous results
+for IDX in $(seq 0 $((CHUNKS-1))); do
+    RESULT_PATH="./playground/data/eval/gqa/answers/$SPLIT/$CKPT/${CHUNKS}_${IDX}.jsonl"
+    if [ -f "$RESULT_PATH" ]; then
+        rm "$RESULT_PATH"
+    fi
+done
+RESULT_PATH="./playground/data/eval/gqa/answers/$SPLIT/$CKPT/merge.jsonl"
+if [ -f "$RESULT_PATH" ]; then
+    rm "$RESULT_PATH"
+fi
 
 for IDX in $(seq 0 $((CHUNKS-1))); do
     CUDA_VISIBLE_DEVICES=${GPULIST[$IDX]} python -m llava.eval.model_vqa_loader \
@@ -26,7 +40,7 @@ done
 
 wait
 
-output_file=./playground/data/eval/gqa/answers/$SPLIT/$CKPT/merge.jsonl
+output_file=$RESULT_PATH
 
 # Clear out the output file if it exists.
 > "$output_file"

@@ -18,7 +18,8 @@ python -m llava.eval.model_vqa_science \
     --answers-file $RESULT_PATH \
     --single-pred-prompt \
     --temperature 0 \
-    --conv-mode vicuna_v1
+    --conv-mode vicuna_v1 \
+    $@
 
 python llava/eval/eval_science_qa.py \
     --base-dir ./playground/data/eval/scienceqa \

@@ -5,55 +5,8 @@ import torch.nn as nn
 
 from transformers import CLIPVisionModel, CLIPImageProcessor, CLIPVisionConfig
 
-from llava.model.token_reduction import tome
-
-
-def pixel_shuffle(vision_features: torch.Tensor, scale_factor: float = 0.5):
-    """Perform pixel shuffle downsampling on vision features.
-
-    Args:
-        vision_features (`torch.Tensor`):
-            Input tensor of shape (batch_size, width, height, channels).
-        scale_factor (`float`, *optional*, defaults to `0.5`):
-            Factor by which to downsample. Default is 0.5, which halves the dimensions.
-
-    Returns:
-        vision_features (`torch.Tensor`):
-            Downsampled tensor of shape (batch_size, height*scale_factor, width*scale_factor, channels/(scale_factor^2)).
-    """
-    batch_size, *feature_size, channels = vision_features.size()
-    if len(feature_size) == 2:
-        width, height = feature_size
-    elif len(feature_size) == 1:
-        width = height = int(feature_size[0] ** 0.5)
-        vision_features = vision_features.view(batch_size, width, height, channels)
-    else:
-        raise ValueError('Unexpected feature size: {}'.format(feature_size))
-    
-    if height % scale_factor != 0 or width % scale_factor != 0:
-        raise ValueError(
-            'Height and width must be divisible by scale_factor for proper downsampling.'
-        )
-
-    # Reshape to allow downsampling
-    vision_features = vision_features.view(
-        batch_size, width, int(height * scale_factor), int(channels / scale_factor)
-    )
-    # Permute dimensions to align downsampled axis correctly
-    vision_features = vision_features.permute(0, 2, 1, 3).contiguous()
-
-    # Reshape to achieve final downsampled dimensions
-    vision_features = vision_features.view(
-        batch_size,
-        int(height * scale_factor),
-        int(width * scale_factor),
-        int(channels / (scale_factor**2)),
-    )
-
-    # Swap height and width back for proper orientation
-    vision_features = vision_features.permute(0, 2, 1, 3).contiguous()
-
-    return vision_features
+from llava.model.token_reduction import tome, tome_shuffle
+from llava.model.token_reduction.pixel_shuffle import pixel_shuffle
 
 class CLIPVisionTower(nn.Module):
     def __init__(self, vision_tower, args, delay_load=False):
@@ -64,7 +17,7 @@ class CLIPVisionTower(nn.Module):
         self.vision_tower_name = vision_tower
         self.select_layer = args.mm_vision_select_layer
         self.select_feature = getattr(args, 'mm_vision_select_feature', 'patch')
-        self.downsample_factor = getattr(args, 'mm_vision_downsample_factor', 1.)
+        self.downsample_factor = getattr(args, 'mm_vision_downsample_factor', 0.5)
         
         if not delay_load:
             self.load_model()
@@ -94,7 +47,12 @@ class CLIPVisionTower(nn.Module):
             # apply reduction
             if self.reduction_cfg.get('type', 'tome').lower() == 'tome':
                 tome.patch.hf_clip(self.vision_tower)
-                self.vision_tower.r = self.reduction_cfg.get('r', 4)
+                self.vision_tower.r = self.reduction_cfg.get('r', 1)
+            elif self.reduction_cfg.get('type').lower() == 'tome_shuffle':
+                tome_shuffle.patch.hf_clip(self.vision_tower, shuffle_factor=self.reduction_cfg.get('shuffle_factor', self.downsample_factor))
+                assert self.downsample_factor == self.vision_tower._tome_info['shuffle_factor'], f"downsample_factor ({self.downsample_factor}) must be equal to shuffle_factor ({self.vision_tower._tome_info['shuffle_factor']}) when using shuffle_tome"
+                # pixel shuffle will be applied in shuffle_tome
+                self.vision_tower.r = self.reduction_cfg.get('r', 1)
             else:
                 raise ValueError(f'Unexpected reduction type: {self.reduction_cfg.get("type", "tome")}')
 
@@ -122,13 +80,19 @@ class CLIPVisionTower(nn.Module):
             image_forward_outs = self.vision_tower(images.to(device=self.device, dtype=self.dtype), output_hidden_states=True)
             image_features = self.feature_select(image_forward_outs).to(images.dtype)
         
-        # apply pixel shuffle if downsample_factor is less than 1
+        # apply pixel shuffle
         if self.downsample_factor < 1:
-            image_features = pixel_shuffle(image_features, scale_factor=self.downsample_factor)
-            # flatten image_features to (batch_size, num_patches, hidden_size)
-            batch_size, width, height, hidden_size = image_features.size()
-            image_features = image_features.view(batch_size, width * height, hidden_size)
-
+            if self.reduction_cfg and self.reduction_cfg.get('type', 'tome').lower() == 'tome_shuffle':
+                # apply pixel shuffle if using tome_shuffle
+                batch_size, seq_len, hidden_size = image_features.shape
+                scale_factor = int(1 / self.vision_tower._tome_info['shuffle_factor'] ** 2)
+                image_features = image_features.view(batch_size, seq_len // scale_factor, int(hidden_size * scale_factor))
+            else:
+                image_features = pixel_shuffle(image_features, scale_factor=self.downsample_factor)
+                # flatten image_features to (batch_size, num_patches, hidden_size)
+                batch_size, width, height, hidden_size = image_features.size()
+                image_features = image_features.view(batch_size, width * height, hidden_size)
+        
         return image_features
 
     @property
@@ -165,11 +129,12 @@ class CLIPVisionTower(nn.Module):
         npatches = npatches // int(1 / self.downsample_factor ** 2)
         # take reduction into consideration
         if self.reduction_cfg:
-            import pdb;pdb.set_trace()
-            if self.reduction_cfg.get('type', 'tome').lower() == 'tome':
+            if self.reduction_cfg.get('type', 'tome').lower() in ('tome', 'tome_shuffle'):
                 nlayers = len(self.vision_tower.vision_model.encoder.layers)
                 select_layer = self.select_layer if self.select_layer >= 0 else nlayers + self.select_layer + 1
                 npatches = npatches - int(sum(tome.utils.parse_r(nlayers, self.vision_tower.r)[:select_layer]))
+                if self.reduction_cfg.get('type').lower() == 'tome_shuffle':
+                    npatches = int(npatches * (self.vision_tower._tome_info['shuffle_factor'] ** 2))
             else:
                 raise ValueError(f'Unexpected reduction type: {self.reduction_cfg.get("type", "tome")}')
         return npatches

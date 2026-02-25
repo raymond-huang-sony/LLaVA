@@ -32,11 +32,25 @@ class ToMeCLIPEncoderLayer(CLIPEncoderLayer):
         prefix_tokens = x[:, :nprefix, :]
         spatial_tokens = x[:, nprefix:, :]
         return prefix_tokens, spatial_tokens
+
+    def _parse_shuffled(self, shuffled, scale_factor=0.5, mode='concat'):
+        if mode == 'concat':
+            return shuffled
+        bsz, seq_len, hidden_size = shuffled.shape
+        shuffled = shuffled.view(bsz, seq_len, int(1 / scale_factor ** 2), -1)
+        if mode == 'mean':
+            shuffled = shuffled.mean(2)
+        elif mode == 'max':
+            shuffled = shuffled.max(2)[0]
+        else:
+            raise TypeError(f'Unexpected shuffle mode: {mode}')
+        return shuffled
     
-    def _shuffle(self, x, scale_factor=0.5):
+    def _shuffle(self, x, scale_factor=0.5, mode='concat'):
         extra_x, spatial_x = self._split_tokens(x)
         n, k, d = spatial_x.shape
         spatial_x = spatial_x.view(n, int(k * (scale_factor ** 2)), int(d / (scale_factor ** 2)))
+        spatial_x = self._parse_shuffled(spatial_x, scale_factor=scale_factor, mode=mode)
         return extra_x, spatial_x
 
     def _unshuffle(self, x, scale_factor=0.5, extra_tokens=None):
@@ -84,7 +98,7 @@ class ToMeCLIPEncoderLayer(CLIPEncoderLayer):
             do_shuffle = self._tome_info['shuffle_factor'] < 1
             if do_shuffle:
                 # apply pixel shuffle
-                _, metric = self._shuffle(metric, scale_factor=self._tome_info['shuffle_factor'])
+                _, metric = self._shuffle(metric, scale_factor=self._tome_info['shuffle_factor'], mode='max')
                 extra_hidden_states, hidden_states = self._shuffle(hidden_states, scale_factor=self._tome_info['shuffle_factor'])
                 # update size from token-wise to region-wise to be aligned with pixel shuffle
                 scale_factor = int(1 / self._tome_info['shuffle_factor'] ** 2)
@@ -129,11 +143,12 @@ class ToMeCLIPEncoderLayer(CLIPEncoderLayer):
 
 class ToMeCLIPEncoderFirstLayer(ToMeCLIPEncoderLayer):
 
-    def _shuffle(self, x, scale_factor=0.5):
+    def _shuffle(self, x, scale_factor=0.5, mode='concat'):
         extra_tokens, spatial_tokens = self._split_tokens(x)
         spatial_tokens = pixel_shuffle(spatial_tokens, scale_factor=scale_factor)
         bsz, w, h, d = spatial_tokens.shape
         spatial_tokens = spatial_tokens.view(bsz, w * h, d)
+        spatial_tokens = self._parse_shuffled(spatial_tokens, scale_factor=scale_factor, mode=mode)
         return extra_tokens, spatial_tokens
 
 
@@ -252,7 +267,7 @@ def make_tome_class(transformer_class):
 
 
 def apply_patch(
-    model: CLIPVisionModel, trace_source: bool = False, prop_attn: bool = True,
+    model: CLIPVisionModel, trace_source: bool = True, prop_attn: bool = True,
     shuffle_factor: float = 1.0,
 ):
     """

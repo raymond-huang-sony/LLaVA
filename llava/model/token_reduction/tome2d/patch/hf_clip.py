@@ -16,7 +16,8 @@ import torch
 import torch.nn as nn
 from transformers.models.clip.modeling_clip import CLIPVisionModel, CLIPEncoderLayer, CLIPAttention
 
-from ...tome.merge import bipartite_soft_matching, merge_source, merge_wavg
+from ..merge import bipartite_soft_matching
+from ...tome.merge import merge_source, merge_wavg
 from ...tome.utils import parse_r
 
 
@@ -37,30 +38,30 @@ class ToMeCLIPEncoderLayer(CLIPEncoderLayer):
         source = tome_info.get('source', None)
         if tome_info.get("trace_source", False):
             source = merge_source(merge, hidden_states, source)
-        size = tome_info.get('size', None)
-        hidden_states, size = merge_wavg(merge, hidden_states, size)
-        return hidden_states, size
+        raw_size = tome_info.get('size', None)
+        hidden_states, size = merge_wavg(merge, hidden_states, raw_size)
+        metric, _ = merge_wavg(merge, metric, raw_size)
+        return hidden_states, size, source, metric
 
     def _apply_tome2d(self, r, metric, hidden_states, **tome_info):
         bsz, seq_len, dim = hidden_states.shape
         nprefix = int(tome_info.get('class_token', False)) + int(tome_info.get('distill_token', False))
 
+        trace_source = tome_info.pop("trace_source", False)
+        size, source = tome_info.pop('size', None), tome_info.pop('source', None)
         if seq_len <= nprefix:
-            return hidden_states
+            return hidden_states, size, source, metric
 
         npatches = seq_len - nprefix
         h = w = math.isqrt(npatches)
         assert h * w == npatches, "ToMe2D can only be applied when the non-prefix tokens form a square"
         
-        size = tome_info.get('size', None)
         if size is None:
             size = torch.ones_like(hidden_states[..., 0, None])
 
-    
-        source = tome_info.get("source", None)
-        if tome_info.get("trace_source", False) and source is None:
+        if trace_source and source is None:
             source = torch.eye(seq_len, device=hidden_states.device, dtype=hidden_states.dtype)[None, ...].expand(bsz, seq_len, seq_len)
-        source_dim = source.shape[-1] if tome_info.get("trace_source", False) else None
+        source_dim = source.shape[-1] if trace_source else None
 
         prefix_hidden = hidden_states[:, :nprefix, :]
         spatial_hidden = hidden_states[:, nprefix:, :]
@@ -71,76 +72,81 @@ class ToMeCLIPEncoderLayer(CLIPEncoderLayer):
 
         prefix_source = None
         spatial_source = None
-        if tome_info.get("trace_source", False):
+        if trace_source:
             prefix_source = source[:, :nprefix, :]
             spatial_source = source[:, nprefix:, :]
 
         row_r = min(r // 2, w // 2)
         col_r = min(r // 2, h // 2)
 
-        row_hidden = spatial_hidden.reshape(batch * h, w, channels)
-        row_metric = spatial_metric.reshape(batch * h, w, -1)
-        row_size = spatial_size.reshape(batch, h, w, 1).reshape(batch * h, w, 1)
+        row_hidden = spatial_hidden.reshape(bsz * h, w, dim)
+        row_metric = spatial_metric.reshape(bsz * h, w, -1)
+        row_size = spatial_size.reshape(bsz * h, w, 1)
 
         row_source = None
-        if self._tome_info["trace_source"]:
-            row_source = spatial_source.reshape(batch, h, w, source_dim).reshape(batch * h, w, source_dim)
+        if trace_source:
+            row_source = spatial_source.reshape(bsz, h, w, source_dim).reshape(bsz * h, w, source_dim)
 
+        # since ToMe will be applied to spatial tokens only
+        # we set class_token and distill_token to be False here
+        tome_info.update({'class_token': False, 'distill_token': False})
         if row_r > 0:
-            row_merge, _ = bipartite_soft_matching(row_metric, row_r, False, False)
-            row_metric, _ = merge_wavg(row_merge, row_metric, row_size)
-            if self._tome_info["trace_source"]:
-                row_source = merge_source(row_merge, row_hidden, row_source)
-            row_hidden, row_size = merge_wavg(row_merge, row_hidden, row_size)
-
+            row_hidden, row_size, row_source, row_metric = self._apply_tome(
+                row_r, row_metric, row_hidden, 
+                size=row_size, source=row_source, trace_source=trace_source, 
+                **tome_info
+            )
+            
+        # reshape row-major tensors back to 2d
         row_w = row_hidden.shape[1]
-        row_hidden_2d = row_hidden.reshape(batch, h, row_w, channels)
-        row_metric_2d = row_metric.reshape(batch, h, row_w, -1)
-        row_size_2d = row_size.reshape(batch, h, row_w, 1)
-        row_source_2d = None
-        if self._tome_info["trace_source"]:
-            row_source_2d = row_source.reshape(batch, h, row_w, source_dim)
+        row_hidden = row_hidden.reshape(bsz, h, row_w, dim)
+        row_metric = row_metric.reshape(bsz, h, row_w, -1)
+        row_size = row_size.reshape(bsz, h, row_w, 1)
+        if trace_source:
+            row_source = row_source.reshape(bsz, h, row_w, source_dim)
 
+        # apply column-wise tome
         if col_r > 0:
-            col_hidden = row_hidden_2d.permute(0, 2, 1, 3).reshape(batch * row_w, h, channels)
-            col_metric = row_metric_2d.permute(0, 2, 1, 3).reshape(batch * row_w, h, channels)
-            col_size = row_size_2d.permute(0, 2, 1, 3).reshape(batch * row_w, h, 1)
-
+            # convert to column-major tensors
+            col_hidden = row_hidden.permute(0, 2, 1, 3).reshape(bsz * row_w, h, dim)
+            col_metric = row_metric.permute(0, 2, 1, 3).reshape(bsz * row_w, h, -1)
+            col_size = row_size.permute(0, 2, 1, 3).reshape(bsz * row_w, h, 1)
             col_source = None
-            if self._tome_info["trace_source"]:
-                col_source = row_source_2d.permute(0, 2, 1, 3).reshape(batch * row_w, h, source_dim)
+            if trace_source:
+                col_source = row_source.permute(0, 2, 1, 3).reshape(bsz * row_w, h, source_dim)
+            
+            # apply ToMe on columns
+            col_hidden, col_size, col_source, col_metric = self._apply_tome(
+                col_r, col_metric, col_hidden, 
+                size=col_size, source=col_source, trace_source=trace_source, 
+                **tome_info
+            )
 
-            col_merge, _ = bipartite_soft_matching(col_metric, col_r, False, False)
-            col_metric, _ = merge_wavg(col_merge, col_metric, col_size)
-            if self._tome_info["trace_source"]:
-                col_source = merge_source(col_merge, col_hidden, col_source)
-            col_hidden, col_size = merge_wavg(col_merge, col_hidden, col_size)
-
+            # recover to row-major tensors
             col_h = col_hidden.shape[1]
-            col_hidden = col_hidden.reshape(batch, row_w, col_h, channels).reshape(batch, row_w * col_h, channels)
-            col_size = col_size.reshape(batch, row_w, col_h, 1).reshape(batch, row_w * col_h, 1)
-            if self._tome_info["trace_source"]:
-                col_source = col_source.reshape(batch, row_w, col_h, source_dim).reshape(batch, row_w * col_h, source_dim)
+            col_hidden = col_hidden.reshape(bsz, row_w, col_h, dim).permute(0, 2, 1, 3).reshape(bsz, row_w * col_h, dim)
+            col_size = col_size.reshape(bsz, row_w, col_h, 1).permute(0, 2, 1, 3).reshape(bsz, row_w * col_h, 1)
+            col_metric = col_metric.reshape(bsz, row_w, col_h, -1).permute(0, 2, 1, 3).reshape(bsz, row_w * col_h, -1)
+            if trace_source:
+                col_source = col_source.reshape(bsz, row_w, col_h, source_dim).permute(0, 2, 1, 3).reshape(bsz, row_w * col_h, source_dim)
 
             final_hidden = col_hidden
             final_size = col_size
-            final_source = col_source if self._tome_info["trace_source"] else None
+            final_source = col_source if trace_source else None
+            final_metric = col_metric
         else:
-            final_hidden = row_hidden.reshape(batch, -1, channels)
-            final_size = row_size.reshape(batch, -1, 1)
-            final_source = (
-                row_source.reshape(batch, -1, source_dim)
-                if self._tome_info["trace_source"]
-                else None
-            )
+            final_hidden = row_hidden.reshape(bsz, -1, dim)
+            final_size = row_size.reshape(bsz, -1, 1)
+            final_source = row_source.reshape(bsz, -1, source_dim) if trace_source else None
+            final_metric = row_metric.reshape(bsz, -1, row_metric.shape[-1])
 
         hidden_states = torch.cat([prefix_hidden, final_hidden], dim=1)
-        self._tome_info["size"] = torch.cat([prefix_size, final_size], dim=1)
+        size = torch.cat([prefix_size, final_size], dim=1)
 
-        if self._tome_info["trace_source"]:
-            self._tome_info["source"] = torch.cat([prefix_source, final_source], dim=1)
+        if trace_source:
+            source = torch.cat([prefix_source, final_source], dim=1)
 
-        return hidden_states
+        return hidden_states, size, source, final_metric
 
     def forward(
         self,
@@ -175,9 +181,12 @@ class ToMeCLIPEncoderLayer(CLIPEncoderLayer):
         hidden_states = residual + hidden_states
 
         # Note: ToMe is applied here
-        r = self._tome_info["r"].pop(0)
+        global_r = self._tome_info.pop('r')
+        r = global_r.pop(0)
         if r > 0:
-            hidden_states = self._apply_tome(r, metric, hidden_states)
+            hidden_states, self._tome_info['size'], self._tome_info['source'], _ = \
+                self._apply_tome2d(r, metric, hidden_states, **self._tome_info)
+        self._tome_info['r'] = global_r
 
         residual = hidden_states
         hidden_states = self.layer_norm2(hidden_states)

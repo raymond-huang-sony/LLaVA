@@ -17,7 +17,7 @@ class CLIPVisionTower(nn.Module):
         self.vision_tower_name = vision_tower
         self.select_layer = args.mm_vision_select_layer
         self.select_feature = getattr(args, 'mm_vision_select_feature', 'patch')
-        self.downsample_factor = getattr(args, 'mm_vision_downsample_factor', 1)
+        self.downsample_factor = getattr(args, 'mm_vision_downsample_factor', 1.)
         
         if not delay_load:
             self.load_model()
@@ -26,7 +26,7 @@ class CLIPVisionTower(nn.Module):
         else:
             self.cfg_only = CLIPVisionConfig.from_pretrained(self.vision_tower_name)
 
-    def load_model(self, device_map=None, reduction_cfg=None):
+    def load_model(self, device_map=None, reduction_cfg=None, downsample_factor=None):
         if self.is_loaded:
             print('{} is already loaded, `load_model` called again, skipping.'.format(self.vision_tower_name))
             return
@@ -34,8 +34,11 @@ class CLIPVisionTower(nn.Module):
         self.image_processor = CLIPImageProcessor.from_pretrained(self.vision_tower_name)
         self.vision_tower = CLIPVisionModel.from_pretrained(self.vision_tower_name, device_map=device_map)
         # Load self.downsample_factor from config if available, otherwise use args
-        if hasattr(self.vision_tower.config, 'downsample_factor'):
+        if downsample_factor is not None:
+            self.downsample_factor = downsample_factor
+        elif hasattr(self.vision_tower.config, 'downsample_factor'):
             self.downsample_factor = self.vision_tower.config.downsample_factor
+        print(f"Using downsample_factor={self.downsample_factor} for {self.vision_tower_name}")
         # Save downsample_factor to config for checkpoint persistence
         self.vision_tower.config.downsample_factor = self.downsample_factor
         self.vision_tower.requires_grad_(False)
@@ -46,7 +49,8 @@ class CLIPVisionTower(nn.Module):
                 self.reduction_cfg = yaml.safe_load(file)
             # apply reduction
             if self.reduction_cfg.get('type', 'tome').lower() in ('tome', 'tome2d'):
-                tome.patch.hf_clip(self.vision_tower)
+                patch_fn = tome.patch.hf_clip if self.reduction_cfg['type'].lower() == 'tome' else tome2d.patch.hf_clip
+                patch_fn(self.vision_tower)
                 self.vision_tower.r = self.reduction_cfg.get('r', 1)
             elif self.reduction_cfg.get('type').lower() == 'tome_shuffle':
                 tome_shuffle.patch.hf_clip(self.vision_tower, shuffle_factor=self.reduction_cfg.get('shuffle_factor', self.downsample_factor))
@@ -82,7 +86,7 @@ class CLIPVisionTower(nn.Module):
         
         # apply pixel shuffle
         if self.downsample_factor < 1:
-            if self.reduction_cfg and self.reduction_cfg.get('type', 'tome').lower() == 'tome_shuffle':
+            if getattr(self, 'reduction_cfg', None) and self.reduction_cfg.get('type', 'tome').lower() == 'tome_shuffle':
                 # apply pixel shuffle if using tome_shuffle
                 batch_size, seq_len, hidden_size = image_features.shape
                 scale_factor = int(1 / self.vision_tower._tome_info['shuffle_factor'] ** 2)
@@ -125,18 +129,24 @@ class CLIPVisionTower(nn.Module):
     @property
     def num_patches(self):
         npatches = (self.config.image_size // self.config.patch_size) ** 2
-        # take pixel shuffle into consideration
-        npatches = npatches // int(1 / self.downsample_factor ** 2)
         # take reduction into consideration
-        if self.reduction_cfg:
-            if self.reduction_cfg.get('type', 'tome').lower() in ('tome', 'tome_shuffle', 'tome2d'):
+        if getattr(self, 'reduction_cfg', None):
+            if self.reduction_cfg.get('type', 'tome').lower() in ('tome', 'tome_shuffle'):
                 nlayers = len(self.vision_tower.vision_model.encoder.layers)
                 select_layer = self.select_layer if self.select_layer >= 0 else nlayers + self.select_layer + 1
                 npatches = npatches - int(sum(tome.utils.parse_r(nlayers, self.vision_tower.r)[:select_layer]))
                 if self.reduction_cfg.get('type').lower() == 'tome_shuffle':
                     npatches = int(npatches * (self.vision_tower._tome_info['shuffle_factor'] ** 2))
+            elif self.reduction_cfg.get('type', 'tome').lower() == 'tome2d':
+                nlayers = len(self.vision_tower.vision_model.encoder.layers)
+                select_layer = self.select_layer if self.select_layer >= 0 else nlayers + self.select_layer + 1
+                for i, r in enumerate(tome.utils.parse_r(nlayers, self.vision_tower.r)[:select_layer]):
+                    assert r % 2 == 0, f"Only even reduction is supported in tome2d, but got r={r} at layer {i}"
+                    npatches = int(((npatches ** 0.5) - r // 2) ** 2)
             else:
                 raise TypeError(f'Unexpected reduction type: {self.reduction_cfg.get("type", "tome")}')
+        # take pixel shuffle into consideration
+        npatches = npatches // int(1 / self.downsample_factor ** 2)
         return npatches
 
 

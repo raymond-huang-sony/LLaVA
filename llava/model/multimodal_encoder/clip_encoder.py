@@ -5,7 +5,7 @@ import torch.nn as nn
 
 from transformers import CLIPVisionModel, CLIPImageProcessor, CLIPVisionConfig
 
-from llava.model.token_reduction import tome, tome_shuffle, tome2d, cume
+from llava.model.token_reduction import tome, tome_shuffle, tome2d, cume, expedite
 from llava.model.token_reduction.pixel_shuffle import pixel_shuffle
 
 class CLIPVisionTower(nn.Module):
@@ -59,6 +59,8 @@ class CLIPVisionTower(nn.Module):
                 self.vision_tower.r = self.reduction_cfg.get('r', 1)
             elif self.reduction_cfg.get('type').lower() == 'cume':
                 cume.patch.hf_clip(self.vision_tower, loc=self.reduction_cfg['loc'], rh=self.reduction_cfg['rh'], rw=self.reduction_cfg['rw'])
+            elif self.reduction_cfg.get('type').lower() == 'expedite':
+                expedite.patch.hf_clip(self.vision_tower, num_clusters=self.reduction_cfg['num_clusters'], loc=self.reduction_cfg.get('loc', -1), niters=self.reduction_cfg.get('niters', 5), temperature=self.reduction_cfg.get('temperature', 0.01), window_size=self.reduction_cfg.get('window_size', 5), num_prefix_token=self.reduction_cfg.get('num_prefix_token', 1))
             else:
                 raise TypeError(f'Unexpected reduction type: {self.reduction_cfg.get("type", "tome")}')
 
@@ -145,9 +147,12 @@ class CLIPVisionTower(nn.Module):
                     npatches = int(((npatches ** 0.5) - r // 2) ** 2)
             elif self.reduction_cfg.get('type', 'tome').lower() == 'cume':
                 rh, rw = self.reduction_cfg['rh'], self.reduction_cfg['rw']
-                if self.reduction_cfg['loc'] < select_layer:
+                if self.reduction_cfg['loc'] <= select_layer:
                     npatches_per_side = int(npatches ** 0.5)
                     npatches = (npatches_per_side - rh) * (npatches_per_side - rw)
+            elif self.reduction_cfg.get('type', 'tome').lower() == 'expedite':
+                if self.reduction_cfg['loc'] <= select_layer:
+                    npatches = self.reduction_cfg['num_clusters']
             else:
                 raise TypeError(f'Unexpected reduction type: {self.reduction_cfg.get("type", "tome")}')
         # take pixel shuffle into consideration

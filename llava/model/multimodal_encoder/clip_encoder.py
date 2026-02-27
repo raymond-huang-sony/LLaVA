@@ -5,7 +5,7 @@ import torch.nn as nn
 
 from transformers import CLIPVisionModel, CLIPImageProcessor, CLIPVisionConfig
 
-from llava.model.token_reduction import tome, tome_shuffle, tome2d
+from llava.model.token_reduction import tome, tome_shuffle, tome2d, cume
 from llava.model.token_reduction.pixel_shuffle import pixel_shuffle
 
 class CLIPVisionTower(nn.Module):
@@ -57,6 +57,8 @@ class CLIPVisionTower(nn.Module):
                 assert self.downsample_factor == self.vision_tower._tome_info['shuffle_factor'], f"downsample_factor ({self.downsample_factor}) must be equal to shuffle_factor ({self.vision_tower._tome_info['shuffle_factor']}) when using shuffle_tome"
                 # pixel shuffle will be applied in shuffle_tome
                 self.vision_tower.r = self.reduction_cfg.get('r', 1)
+            elif self.reduction_cfg.get('type').lower() == 'cume':
+                cume.patch.hf_clip(self.vision_tower, loc=self.reduction_cfg['loc'], rh=self.reduction_cfg['rh'], rw=self.reduction_cfg['rw'])
             else:
                 raise TypeError(f'Unexpected reduction type: {self.reduction_cfg.get("type", "tome")}')
 
@@ -131,18 +133,21 @@ class CLIPVisionTower(nn.Module):
         npatches = (self.config.image_size // self.config.patch_size) ** 2
         # take reduction into consideration
         if getattr(self, 'reduction_cfg', None):
+            nlayers = len(self.vision_tower.vision_model.encoder.layers)
+            select_layer = self.select_layer if self.select_layer >= 0 else nlayers + self.select_layer + 1
             if self.reduction_cfg.get('type', 'tome').lower() in ('tome', 'tome_shuffle'):
-                nlayers = len(self.vision_tower.vision_model.encoder.layers)
-                select_layer = self.select_layer if self.select_layer >= 0 else nlayers + self.select_layer + 1
                 npatches = npatches - int(sum(tome.utils.parse_r(nlayers, self.vision_tower.r)[:select_layer]))
                 if self.reduction_cfg.get('type').lower() == 'tome_shuffle':
                     npatches = int(npatches * (self.vision_tower._tome_info['shuffle_factor'] ** 2))
             elif self.reduction_cfg.get('type', 'tome').lower() == 'tome2d':
-                nlayers = len(self.vision_tower.vision_model.encoder.layers)
-                select_layer = self.select_layer if self.select_layer >= 0 else nlayers + self.select_layer + 1
                 for i, r in enumerate(tome.utils.parse_r(nlayers, self.vision_tower.r)[:select_layer]):
                     assert r % 2 == 0, f"Only even reduction is supported in tome2d, but got r={r} at layer {i}"
                     npatches = int(((npatches ** 0.5) - r // 2) ** 2)
+            elif self.reduction_cfg.get('type', 'tome').lower() == 'cume':
+                rh, rw = self.reduction_cfg['rh'], self.reduction_cfg['rw']
+                if self.reduction_cfg['loc'] < select_layer:
+                    npatches_per_side = int(npatches ** 0.5)
+                    npatches = (npatches_per_side - rh) * (npatches_per_side - rw)
             else:
                 raise TypeError(f'Unexpected reduction type: {self.reduction_cfg.get("type", "tome")}')
         # take pixel shuffle into consideration

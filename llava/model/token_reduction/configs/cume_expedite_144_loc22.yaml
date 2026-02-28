@@ -1,0 +1,7 @@
+type: cume_expedite
+loc: 22
+rh: 12
+rw: 12
+niters: 1
+temperture: 0.01
+window_size: 3

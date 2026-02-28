@@ -56,6 +56,44 @@ def pairwise_dist(f1, f2):
             - 2 * torch.einsum("bcm, bcn -> bmn", f2, f1))
 
 
+def get_local_window_mask(
+    num_spixels_width: int, num_spixels_height: int, 
+    label_map: torch.Tensor, window_size: int, device: torch.device = None
+):
+    if device is None:
+        device = label_map.device
+    num_spixels = num_spixels_width * num_spixels_height
+    spixels_number = torch.arange(num_spixels, device=device)[None, :, None]
+    relative_labels_widths = label_map[:, None] % num_spixels_width - spixels_number % num_spixels_width
+    relative_labels_heights = torch.div(label_map[:, None], num_spixels_width, rounding_mode='trunc') - torch.div(spixels_number, num_spixels_width, rounding_mode='trunc')
+    assert window_size % 2 == 1, "window_size should be an odd number."
+    r = window_size // 2
+    mask = torch.logical_and(torch.abs(relative_labels_widths) <= r, torch.abs(relative_labels_heights) <= r)
+    return mask
+
+
+def kmeans(
+    centroids: torch.Tensor, 
+    pixel_features: torch.Tensor, 
+    n_iters: int = 5, 
+    temperture: float = 0.01, 
+    mask: torch.Tensor = None
+):
+    permuted_pixel_features = pixel_features.permute(0, 2, 1)  # (B, L, C)
+    mask_dist = (~mask) * 1e16
+    for _ in range(n_iters):
+        dist_matrix = pairwise_dist(pixel_features, centroids) # (B, L', L)
+        dist_matrix += mask_dist
+        affinity_matrix = (-dist_matrix * temperture).softmax(1)
+        centroids = torch.bmm(affinity_matrix.detach(), permuted_pixel_features)
+        centroids = centroids / affinity_matrix.detach().sum(2, keepdim=True).clamp_(min=1e-16)
+        centroids = centroids.permute(0, 2, 1)
+    
+    dist_matrix = pairwise_dist(pixel_features, centroids)
+    labels = torch.argmin(dist_matrix, dim=1)
+    return centroids, labels
+
+
 def merge(
     pixel_features: torch.Tensor, num_spixels: int, 
     n_iters: int = 5, temperture: float = 0.01, window_size: int = 5
@@ -82,6 +120,7 @@ def merge(
         num_spixels = (x, x)
     assert isinstance(num_spixels, tuple) and len(num_spixels) == 2, "num_spixels should be a tuple of (num_spixels_width, num_spixels_height)."
 
+    # get initial cluster centroids
     pixel_features = pixel_features.permute(0, 3, 1, 2)
     num_spixels_height, num_spixels_width = num_spixels
     num_spixels = num_spixels_width * num_spixels_height
@@ -89,29 +128,13 @@ def merge(
         pixel_features, num_spixels_width, num_spixels_height
     )
 
-    device = init_label_map.device
-    spixels_number = torch.arange(num_spixels, device=device)[None, :, None]
-    relative_labels_widths = init_label_map[:, None] % num_spixels_width - spixels_number % num_spixels_width
-    relative_labels_heights = torch.div(init_label_map[:, None], num_spixels_width, rounding_mode='trunc') - torch.div(spixels_number, num_spixels_width, rounding_mode='trunc')
-    assert window_size % 2 == 1, "window_size should be an odd number."
-    r = window_size // 2
-    mask = torch.logical_and(torch.abs(relative_labels_widths) <= r, torch.abs(relative_labels_heights) <= r)
-    mask_dist = (~mask) * 1e16
+    # get local window mask
+    mask = get_local_window_mask(num_spixels_width, num_spixels_height, init_label_map, window_size)
 
+    # kmeans clustering
     pixel_features = pixel_features.reshape(*pixel_features.shape[:2], -1)  # (B, C, L)
-    permuted_pixel_features = pixel_features.permute(0, 2, 1)  # (B, L, C)
-
-    for _ in range(n_iters):
-        dist_matrix = pairwise_dist(pixel_features, spixel_features) # (B, L', L)
-        dist_matrix += mask_dist
-        affinity_matrix = (-dist_matrix * temperture).softmax(1)
-        spixel_features = torch.bmm(affinity_matrix.detach(), permuted_pixel_features)
-        spixel_features = spixel_features / affinity_matrix.detach().sum(2, keepdim=True).clamp_(min=1e-16)
-        spixel_features = spixel_features.permute(0, 2, 1)
+    spixel_features, hard_labels = kmeans(spixel_features, pixel_features, n_iters, temperture, mask)
     
-    dist_matrix = pairwise_dist(pixel_features, spixel_features)
-    hard_labels = torch.argmin(dist_matrix, dim=1)
-
     B, C, _ = spixel_features.shape
     spixel_features = spixel_features.permute(0, 2, 1).reshape(B, num_spixels_height, num_spixels_width, C)
     return spixel_features, hard_labels

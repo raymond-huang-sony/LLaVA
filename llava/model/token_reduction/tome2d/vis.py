@@ -70,7 +70,9 @@ def make_visualization(
 
     # `source` is a adjacent matrix between patches of the target image and the `img`
     # for each patch in the target image, take the average of its connected patches from the `img` according to `source`
-    assert (source.sum(1) > 0).all(), "Each target patch must be connected to at least one source patch"
+    if (source.sum(1) == 0).any():
+        nempty = sum(source.sum(1) == 0)
+        print(f"Found {nempty} target patches having no connection to any source patch")
     weights = source.clamp(min=0)
     denom = weights.sum(dim=1, keepdim=True)
     safe_denom = denom.clamp(min=1e-6)

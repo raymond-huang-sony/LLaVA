@@ -64,7 +64,7 @@ class CLIPVisionTower(nn.Module):
             elif self.reduction_cfg.get('type').lower() == 'cume_expedite':
                 cume_expedite.patch.hf_clip(self.vision_tower, loc=self.reduction_cfg['loc'], rh=self.reduction_cfg['rh'], rw=self.reduction_cfg['rw'], niters=self.reduction_cfg.get('niters', 5), temperture=self.reduction_cfg.get('temperture', 0.01), window_size=self.reduction_cfg.get('window_size', 5))
             elif self.reduction_cfg.get('type').lower() == 'anchored_cume':
-                anchored_cume.patch.hf_clip(self.vision_tower, loc=self.reduction_cfg['loc'], rh=self.reduction_cfg['rh'], rw=self.reduction_cfg['rw'], rbf_r=self.reduction_cfg.get('rbf_r', 5), rbf_w=self.reduction_cfg.get('rbf_w', 0.1), sinkhorn_iters=self.reduction_cfg.get('sinkhorn_iters', 3), sinkhorn_epsilon=self.reduction_cfg.get('sinkhorn_epsilon', 0.02))
+                anchored_cume.patch.hf_clip(self.vision_tower, loc=self.reduction_cfg['loc'], rh=self.reduction_cfg['rh'], rw=self.reduction_cfg['rw'], rbf_r=self.reduction_cfg.get('rbf_r', 5), rbf_w=self.reduction_cfg.get('rbf_w', 0.1), sinkhorn_iters=self.reduction_cfg.get('sinkhorn_iters', 3), sinkhorn_epsilon=self.reduction_cfg.get('sinkhorn_epsilon', 0.02), merge=self.reduction_cfg.get('merge', None), merge_window_size=self.reduction_cfg.get('merge_window_size', 5))
             elif self.reduction_cfg.get('type').lower() == 'pooling':
                 pooling.patch.hf_clip(self.vision_tower, loc=self.reduction_cfg['loc'], rh=self.reduction_cfg['rh'], rw=self.reduction_cfg['rw'], pad_token_count=self.reduction_cfg.get('pad_token_count', 1))
             else:

@@ -6,3 +6,4 @@ rbf_r: 5
 rbf_w: 0.1
 sinkhorn_epsilon: 0.02
 sinkhorn_iters: 3
+merge: local_sim

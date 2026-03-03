@@ -1,0 +1,8 @@
+type: anchored_cume
+loc: 0
+rh: 12
+rw: 12
+rbf_r: 5
+rbf_w: 0.1
+sinkhorn_epsilon: 0.02
+sinkhorn_iters: 3

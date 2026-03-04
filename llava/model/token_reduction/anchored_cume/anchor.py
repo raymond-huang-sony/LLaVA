@@ -37,15 +37,27 @@ def compute_local_density(image_features: torch.Tensor, window_size: int = 3):
     return density
 
 
-def init_centroid_loc(N: int, K: int):
+def init_centroid_loc(N=None, K=None):
     """
-    Initialize the KxK centroid locations in a NxN grid
+    Initialize centroid locations in a 2D grid.
     """
-    idx = torch.arange(K, dtype=torch.float32)
-    start = torch.floor(idx * N / K)
-    end = torch.ceil((idx + 1) * N / K)
-    centers = (start + end - 1) / 2
-    h, w = torch.meshgrid(centers, centers, indexing='ij')
+    N = (N, N) if isinstance(N, int) else N
+    K = (K, K) if isinstance(K, int) else K
+    N_height, N_width = N
+    K_height, K_width = K   
+
+    idx_h = torch.arange(K_height, dtype=torch.float32)
+    idx_w = torch.arange(K_width, dtype=torch.float32)
+
+    start_h = torch.floor(idx_h * N_height / K_height)
+    end_h = torch.ceil((idx_h + 1) * N_height / K_height)
+    centers_h = (start_h + end_h - 1) / 2
+
+    start_w = torch.floor(idx_w * N_width / K_width)
+    end_w = torch.ceil((idx_w + 1) * N_width / K_width)
+    centers_w = (start_w + end_w - 1) / 2
+
+    h, w = torch.meshgrid(centers_h, centers_w, indexing='ij')
     return torch.stack([h, w], dim=-1)
 
 

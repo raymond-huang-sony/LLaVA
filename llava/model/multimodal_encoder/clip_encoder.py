@@ -5,7 +5,7 @@ import torch.nn as nn
 
 from transformers import CLIPVisionModel, CLIPImageProcessor, CLIPVisionConfig
 
-from llava.model.token_reduction import tome, tome_shuffle, tome2d, cume, expedite, cume_expedite, anchored_cume, pooling
+from llava.model.token_reduction import tome, tome_shuffle, tome2d, cume, expedite, cume_expedite, anchored_cume, pooling, progressive_anchored_cume
 from llava.model.token_reduction.pixel_shuffle import pixel_shuffle
 
 class CLIPVisionTower(nn.Module):
@@ -67,6 +67,9 @@ class CLIPVisionTower(nn.Module):
                 anchored_cume.patch.hf_clip(self.vision_tower, loc=self.reduction_cfg['loc'], rh=self.reduction_cfg['rh'], rw=self.reduction_cfg['rw'], rbf_r=self.reduction_cfg.get('rbf_r', 5), rbf_w=self.reduction_cfg.get('rbf_w', 0.1), sinkhorn_iters=self.reduction_cfg.get('sinkhorn_iters', 3), sinkhorn_epsilon=self.reduction_cfg.get('sinkhorn_epsilon', 0.02), merge=self.reduction_cfg.get('merge', None), merge_window_size=self.reduction_cfg.get('merge_window_size', 5))
             elif self.reduction_cfg.get('type').lower() == 'pooling':
                 pooling.patch.hf_clip(self.vision_tower, loc=self.reduction_cfg['loc'], rh=self.reduction_cfg['rh'], rw=self.reduction_cfg['rw'], pad_token_count=self.reduction_cfg.get('pad_token_count', 1))
+            elif self.reduction_cfg.get('type').lower() == 'progressive_anchored_cume':
+                progressive_anchored_cume.patch.hf_clip(self.vision_tower, rh=self.reduction_cfg['rh'], rw=self.reduction_cfg['rw'], rbf_r=self.reduction_cfg.get('rbf_r', 5), rbf_w=self.reduction_cfg.get('rbf_w', 0.1), sinkhorn_iters=self.reduction_cfg.get('sinkhorn_iters', 3), sinkhorn_epsilon=self.reduction_cfg.get('sinkhorn_epsilon', 0.02), window_size=self.reduction_cfg.get('window_size', 5))
+                self.vision_tower.r = self.reduction_cfg.get('r', 1)
             else:
                 raise TypeError(f'Unexpected reduction type: {self.reduction_cfg.get("type", "tome")}')
 
@@ -151,7 +154,7 @@ class CLIPVisionTower(nn.Module):
                 for i, r in enumerate(tome.utils.parse_r(nlayers, self.vision_tower.r)[:select_layer + 1]):
                     assert r % 2 == 0, f"Only even reduction is supported in tome2d, but got r={r} at layer {i}"
                     npatches = int(((npatches ** 0.5) - r // 2) ** 2)
-            elif self.reduction_cfg.get('type', 'tome').lower() in ('cume', 'cume_expedite', 'anchored_cume', 'pooling'):
+            elif self.reduction_cfg.get('type', 'tome').lower() in ('cume', 'cume_expedite', 'anchored_cume', 'pooling', 'progressive_anchored_cume'):
                 rh, rw = self.reduction_cfg['rh'], self.reduction_cfg['rw']
                 if self.reduction_cfg['loc'] <= select_layer:
                     npatches_per_side = int(npatches ** 0.5)

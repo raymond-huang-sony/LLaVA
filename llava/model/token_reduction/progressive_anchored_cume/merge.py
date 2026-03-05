@@ -90,15 +90,15 @@ def mask_soft_matching(
     _, labels = split(labels)
 
     with torch.no_grad():
+        B, N, C = labels.shape
+        # at least should keep #cluster tokens
+        r = min(r, N - C + protected) 
+        if r <= 0:
+            return do_nothing
+        
+        # build mask to identify valuable pairs from the same labels
         is_matchable = torch.bmm(labels, labels.transpose(1, 2))  # (batch, tokens, tokens)
         is_matchable = torch.triu(is_matchable, diagonal=1).bool()  # Keep upper triangular to avoid duplicate pairs and self-pairs
-
-        # TODO: add constraint to r
-        # t = is_matchable.view(is_matchable.shape[0], -1).sum(dim=-1)  # number of valid pairs # (batch,)
-        # assert (t[0] == t).all(), f"Expected all samples in the batch to have the same number of valid pairs, but got {t}"
-        # r = min(r, t)
-        # if r <= 0:
-        #     return do_nothing
 
         metric = metric / metric.norm(dim=-1, keepdim=True) # (batch, tokens, dim)
         a = b = metric # (batch, tokens, dims)
@@ -106,7 +106,6 @@ def mask_soft_matching(
         scores = scores.masked_fill(~is_matchable, float('-inf')) # Only consider matchable pairs for merging
 
         # determine tensor dimensions
-        B, N, _ = scores.shape
         num_components = N - r # exactly N-r components after r cycle-free merges, at least one component need to be left
         # Kruskal-style maximum spanning forest + assignment matrix
         # To guarantee exactly N-r connected components we use a greedy Union-Find

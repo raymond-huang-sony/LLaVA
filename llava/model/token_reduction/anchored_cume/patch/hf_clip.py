@@ -2,6 +2,7 @@ import math
 from networkx import density
 from unittest.mock import patch
 from typing import Tuple
+from scipy.optimize import linear_sum_assignment
 
 import torch
 import torch.nn.functional as F
@@ -67,8 +68,20 @@ def apply_patch(
                 # compute patch-to-centers cosine similarity
                 similarity = F.cosine_similarity(centers.unsqueeze(2), patches.unsqueeze(1), dim=-1) # (B, K*K, H*W)
                 # keep similarity only if a token is closed enough to a center
-                similarity *= self.adj_mask.to(similarity.device)
+                similarity.masked_fill_(~self.adj_mask.to(similarity.device), float('-inf'))
                 assigns = similarity.argmax(dim=1)
+            elif self.merge == 'singleton':
+                centers = torch.bmm(scores, patches) # (B, K*K, D)
+                # compute patch-to-centers cosine similarity
+                similarity = F.cosine_similarity(centers.unsqueeze(2), patches.unsqueeze(1), dim=-1) # (B, K*K, H*W)
+                # keep similarity only if a token is closed enough to a center
+                similarity.masked_fill_(~self.adj_mask.to(similarity.device), float('-inf'))
+                # enforce one-to-one assignment by Hungarian algorithm
+                cost = -similarity.detach().cpu().numpy() # (B, K*K, H*W)
+                assert cost.shape[0] == 1, "TODO: batch size > 1 not supported for singleton merge yet"
+                row_ind, col_ind = linear_sum_assignment(cost[0])
+                assigns = torch.zeros_like(similarity[:, 0, :], dtype=torch.long)
+                assigns[0, col_ind] = torch.from_numpy(row_ind).to(assigns.device)
             else:
                 raise TypeError(f"Unsupported merge method {self.merge}")
             # compute the new centroids as the mean of the assigned tokens

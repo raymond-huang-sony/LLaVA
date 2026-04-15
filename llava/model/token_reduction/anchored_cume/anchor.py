@@ -37,6 +37,26 @@ def compute_local_density(image_features: torch.Tensor, window_size: int = 3):
     return density
 
 
+def compute_global_similarity(registers: torch.Tensor, patches: torch.Tensor):
+    # compute global saliency by cosine similarity to the register token
+    registers = registers.mean(1).unsqueeze(1).unsqueeze(1)
+    normed_registers = registers / (registers.norm(dim=-1, keepdim=True) + 1e-8)
+    normed_patches = patches / (patches.norm(dim=-1, keepdim=True) + 1e-8)
+    return (normed_registers * normed_patches).sum(dim=-1) # (B, H, W)
+
+
+def compute_saliency(patches: torch.Tensor, registers: torch.Tensor = None, mode: str = 'local'):
+    if mode == 'local':
+        return compute_local_density(patches)
+    elif mode == 'global':
+        return compute_global_similarity(registers, patches)
+    elif mode == 'local+global':
+        local_density = compute_local_density(patches)
+        global_similarity = compute_global_similarity(registers, patches)
+        return (local_density + global_similarity) / 2
+    raise TypeError(f"Unsupported saliency mode: {mode}")
+
+
 def init_centroid_loc(N: int, K: int):
     """
     Initialize the KxK centroid locations in a NxN grid

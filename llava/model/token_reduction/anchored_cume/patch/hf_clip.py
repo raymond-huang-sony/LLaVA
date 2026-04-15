@@ -2,12 +2,11 @@ import math
 from networkx import density
 from unittest.mock import patch
 from typing import Tuple
-from scipy.optimize import linear_sum_assignment
 
 import torch
 import torch.nn.functional as F
 
-from ..anchor import compute_local_density, compute_spatial_distance_rbf, init_centroid_loc, sinkhorn_knopp
+from ..anchor import compute_saliency, compute_spatial_distance_rbf, init_centroid_loc, sinkhorn_knopp
 
 
 def apply_patch(
@@ -21,7 +20,7 @@ def apply_patch(
         def __init__(
             self, original_block, rh, rw, hw, pad_token_count,
             rbf_r, rbf_w, sinkhorn_iters, sinkhorn_epsilon,
-            merge, merge_window_size,
+            merge, merge_window_size, saliency='local',
         ):
             super().__init__()
             self.original_block = original_block
@@ -35,6 +34,7 @@ def apply_patch(
             self.sinkhorn_epsilon = sinkhorn_epsilon
             self.merge = merge
             self.merge_window_size = merge_window_size
+            self.saliency = saliency
             # get initial centroids
             height, width = hw
             assert height == width
@@ -50,14 +50,15 @@ def apply_patch(
             assert self.adj_mask.any(1).all(), f"Found invalid tokens with no nearby cluster centers in its local window of size {self.merge_window_size}"
             
         def forward(self, x, *args, **kwargs):
-            # compute local density
+            # compute token-wise saliency
             bsz, seq_len, dim = x.shape
             height = width = math.isqrt(seq_len - self.pad_token_count)
             assert height * width == seq_len - self.pad_token_count
+            registers = x[:, :self.pad_token_count, :]
             patches = x[:, self.pad_token_count:, :].view(bsz, height, width, dim)
-            density = compute_local_density(patches)
-            # combine rbf_dist and density as the affinity of each token to each cluster
-            affinity = self.rbf_dist.to(density.device) * density.view(bsz, -1).unsqueeze(1) # (B, K*K, H*W)
+            saliency = compute_saliency(patches, registers=registers, mode=self.saliency)
+            # combine rbf_dist and saliency as the affinity of each token to each cluster
+            affinity = self.rbf_dist.to(saliency.device) * saliency.view(bsz, -1).unsqueeze(1) # (B, K*K, H*W)
             # update affinity with Sinkhorn-Knopp to get balanced assignment
             scores = sinkhorn_knopp(affinity, epsilon=self.sinkhorn_epsilon, iterations=self.sinkhorn_iters) # (B, K*K, H*W)
             patches = patches.view(bsz, height*width, dim)
@@ -66,22 +67,33 @@ def apply_patch(
             elif self.merge == 'local_sim':
                 centers = torch.bmm(scores, patches) # (B, K*K, D)
                 # compute patch-to-centers cosine similarity
-                similarity = F.cosine_similarity(centers.unsqueeze(2), patches.unsqueeze(1), dim=-1) # (B, K*K, H*W)
+                normed_centers = centers / (centers.norm(dim=-1, keepdim=True) + 1e-8)
+                normed_patches = patches / (patches.norm(dim=-1, keepdim=True) + 1e-8)
+                similarity = torch.bmm(normed_centers, normed_patches.transpose(1, 2)) # (B, K*K, H*W)
                 # keep similarity only if a token is closed enough to a center
                 similarity.masked_fill_(~self.adj_mask.to(similarity.device), float('-inf'))
                 assigns = similarity.argmax(dim=1)
             elif self.merge == 'singleton':
                 centers = torch.bmm(scores, patches) # (B, K*K, D)
                 # compute patch-to-centers cosine similarity
-                similarity = F.cosine_similarity(centers.unsqueeze(2), patches.unsqueeze(1), dim=-1) # (B, K*K, H*W)
-                # keep similarity only if a token is closed enough to a center
+                normed_centers = centers / (centers.norm(dim=-1, keepdim=True) + 1e-8)
+                normed_patches = patches / (patches.norm(dim=-1, keepdim=True) + 1e-8)
+                similarity = torch.bmm(normed_centers, normed_patches.transpose(1, 2)) # (B, K*K, H*W)
+                # keep similarity only if a token is close enough to a center
                 similarity.masked_fill_(~self.adj_mask.to(similarity.device), float('-inf'))
-                # enforce one-to-one assignment by Hungarian algorithm
-                cost = -similarity.detach().cpu().numpy() # (B, K*K, H*W)
-                assert cost.shape[0] == 1, "TODO: batch size > 1 not supported for singleton merge yet"
-                row_ind, col_ind = linear_sum_assignment(cost[0])
-                assigns = torch.zeros_like(similarity[:, 0, :], dtype=torch.long)
-                assigns[0, col_ind] = torch.from_numpy(row_ind).to(assigns.device)
+                # enforce one-to-one assignment: batched GPU greedy bipartite matching
+                # greedily assigns each cluster to its best available token, O(K*K * H*W)
+                B_s, K2, HW = similarity.shape
+                device = similarity.device
+                assigns = torch.zeros(B_s, HW, device=device, dtype=torch.long)
+                available = torch.ones(B_s, HW, device=device, dtype=torch.bool)
+                sim = similarity.detach()
+                batch_idx = torch.arange(B_s, device=device)
+                for k in range(K2):
+                    sim_k = sim[:, k].masked_fill(~available, float('-inf'))  # (B, HW)
+                    best = sim_k.argmax(dim=1)  # (B,)
+                    assigns[batch_idx, best] = k
+                    available[batch_idx, best] = False
             else:
                 raise TypeError(f"Unsupported merge method {self.merge}")
             # compute the new centroids as the mean of the assigned tokens
